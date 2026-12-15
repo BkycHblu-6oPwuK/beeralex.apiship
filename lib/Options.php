@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Beeralex\Apiship;
 
 use Beeralex\Core\Config\AbstractOptions;
+use Bitrix\Main\Config\Option;
 
 final class Options extends AbstractOptions
 {
@@ -142,7 +143,7 @@ final class Options extends AbstractOptions
         $this->cacheEnabled = ($options['cache_enabled'] ?? '') === 'Y';
         $this->cacheTtl = max(60, (int)($options['cache_ttl'] ?? 3600));
         $this->httpTimeout = min(120.0, max(1.0, (float)(($options['http_timeout'] ?? '') ?: 15)));
-        $this->webhookSecret = (string)($options['webhook_secret'] ?? '');
+        $this->webhookSecret = (string)Option::getRealValue($this->getModuleId(), 'webhook_secret');
         $this->defaultWeight = max(1, (int)($options['default_weight'] ?? 1000));
         $this->defaultWidth = max(1, (int)($options['default_width'] ?? 20));
         $this->defaultHeight = max(1, (int)($options['default_height'] ?? 20));

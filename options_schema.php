@@ -33,6 +33,12 @@ return Schema::make()
                 default: 'test-' . substr(hash('sha256', 'beeralex.apiship:' . \CMain::GetServerUniqID()), 0, 16)
             );
 
+            $tab->input(
+                'webhook_secret',
+                'Секретный ключ вебхука текущего сайта',
+                default: bin2hex(random_bytes(24))
+            );
+
             $tab->checkbox(
                 'logs_enable',
                 'Включить логирование'

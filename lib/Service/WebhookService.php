@@ -16,14 +16,11 @@ use Beeralex\Apiship\Enum\WebhookEventType;
 use Beeralex\Apiship\Exception\ApiShipException;
 use Beeralex\Apiship\Options;
 use Bitrix\Main\Application;
-use Bitrix\Main\Config\Option;
 use Bitrix\Main\Context;
 use function Beeralex\Apiship\log;
 
 class WebhookService implements WebhookServiceContract
 {
-    protected ?string $webhookSecret = null;
-
     public function __construct(
         protected readonly ClientFactory $clientFactory,
         protected readonly Options $options,
@@ -33,15 +30,13 @@ class WebhookService implements WebhookServiceContract
         protected readonly StatusMapper $statusMapper,
     ) {}
 
-    public function subscribe(string $url, string $type, array $extra = []): array
+    public function subscribe(string $url, string $type): array
     {
-        if (
-            $url !== $this->getUrl()
-            || (array_key_exists('url', $extra) && $extra['url'] !== $url)
-            || (array_key_exists('type', $extra) && $extra['type'] !== $type)
-        ) {
+        if ($url !== $this->getUrl()) {
             throw new ApiShipException('Можно управлять вебхуками только текущего сайта');
         }
+        $secret = $this->getWebhookSecret();
+        $extra = ['authHeaderName' => static::AUTH_HEADER_NAME, 'authHeaderValue' => $secret];
         try {
             $response = $this->clientFactory->getClient()->webhooks()->subscribe($url, $type, $extra);
         } catch (ResponseException $e) {
@@ -50,57 +45,6 @@ class WebhookService implements WebhookServiceContract
         return $response->toArray();
     }
 
-    public function list(): array
-    {
-        $url = $this->getUrl();
-        return array_values(array_filter(
-            $this->allSubscriptions(),
-            static fn(array $subscription): bool => ($subscription['url'] ?? '') === $url
-        ));
-    }
-
-    public function getUrl(): string
-    {
-        $request = Context::getCurrent()->getRequest();
-        return ($request->isHttps() ? 'https://' : 'http://') . $request->getHttpHost()
-            . '/bitrix/services/main/ajax.php?action=beeralex:apiship.api.WebhookController.handle';
-    }
-
-    protected function allSubscriptions(): array
-    {
-        try {
-            $data = $this->clientFactory->getClient()->webhooks()->list()->toArray();
-        } catch (ResponseException $e) {
-            throw new ApiShipException($e->getErrorMessage() ?: $e->getMessage(), (int)$e->getCode(), $e);
-        }
-
-        $rows = isset($data['rows']) && is_array($data['rows']) ? $data['rows'] : $data;
-        return array_values(array_filter($rows, 'is_array'));
-    }
-
-    public function unsubscribe(string $uuid): bool
-    {
-        foreach ($this->list() as $subscription) {
-            if (($subscription['uuid'] ?? '') === $uuid) {
-                $this->deleteSubscription($uuid);
-                return true;
-            }
-        }
-        throw new ApiShipException('Подписка текущего сайта не найдена');
-    }
-
-    protected function deleteSubscription(string $uuid): void
-    {
-        try {
-            $this->clientFactory->getClient()->webhooks()->delete($uuid);
-        } catch (ResponseException $e) {
-            throw new ApiShipException($e->getErrorMessage() ?: $e->getMessage(), (int)$e->getCode(), $e);
-        }
-    }
-
-    /**
-     * Чужие подписки не меняем. Свои действующие подписки и секрет сохраняем.
-     */
     public function subscribeAll(string $url): void
     {
         if ($url !== $this->getUrl()) {
@@ -116,13 +60,7 @@ class WebhookService implements WebhookServiceContract
                 }
             }
 
-            $secret = $this->webhookSecret ?? $this->options->webhookSecret;
-            if ($secret === '') {
-                $secret = bin2hex(random_bytes(24));
-                Option::set($this->options->getModuleId(), 'webhook_secret', $secret);
-                $this->webhookSecret = $secret;
-            }
-            $extra = ['authHeaderName' => static::AUTH_HEADER_NAME, 'authHeaderValue' => $secret];
+            $secret = $this->getWebhookSecret();
             $changed = [];
             try {
                 foreach ($types as $type) {
@@ -141,7 +79,7 @@ class WebhookService implements WebhookServiceContract
                     foreach ($existing as $subscription) {
                         $this->deleteSubscription((string)$subscription['uuid']);
                     }
-                    $this->subscribe($url, $type, $extra);
+                    $this->subscribe($url, $type);
                 }
             } catch (\Throwable $e) {
                 $this->restoreSubscriptions($before, $changed, $e);
@@ -149,7 +87,17 @@ class WebhookService implements WebhookServiceContract
         });
     }
 
-    /** Удаляет только подписки текущего сайта, не сбрасывая секрет. */
+    public function unsubscribe(string $uuid): bool
+    {
+        foreach ($this->list() as $subscription) {
+            if (($subscription['uuid'] ?? '') === $uuid) {
+                $this->deleteSubscription($uuid);
+                return true;
+            }
+        }
+        throw new ApiShipException('Подписка текущего сайта не найдена');
+    }
+
     public function unsubscribeAll(): void
     {
         $this->withSubscriptionsLock(function (): void {
@@ -164,6 +112,72 @@ class WebhookService implements WebhookServiceContract
                 $this->restoreSubscriptions($before, $changed, $e);
             }
         });
+    }
+
+    public function handle(WebhookEventDto $event, string $rawBody): bool
+    {
+        $connection = Application::getInstance()->getConnection();
+        $key = 'apiship_webhook_' . md5($event->orderId !== '' ? $event->orderId : $rawBody);
+        if (!$connection->lock($key, 30)) {
+            throw new ApiShipException('Заказ ApiShip уже обновляется другим вебхуком');
+        }
+        try {
+            return $this->handleLocked($event, $rawBody);
+        } finally {
+            $connection->unlock($key);
+        }
+    }
+
+    public function list(): array
+    {
+        $url = $this->getUrl();
+        return array_values(array_filter(
+            $this->allSubscriptions(),
+            static fn(array $subscription): bool => ($subscription['url'] ?? '') === $url
+        ));
+    }
+
+    public function getUrl(): string
+    {
+        $request = Context::getCurrent()->getRequest();
+        return ($request->isHttps() ? 'https://' : 'http://') . $request->getHttpHost()
+            . '/bitrix/services/main/ajax.php?action=beeralex:apiship.api.WebhookController.handle';
+    }
+
+    public function getWebhookSecret(): string
+    {
+        $secret = $this->options->webhookSecret;
+        if ($secret === '') {
+            throw new ApiShipException('Секретный ключ вебхука не сохранен в настройках модуля');
+        }
+        return $secret;
+    }
+
+    public function isAuthorized(?string $headerValue): bool
+    {
+        $secret = $this->options->webhookSecret;
+        return $secret !== '' && is_string($headerValue) && hash_equals($secret, $headerValue);
+    }
+
+    protected function allSubscriptions(): array
+    {
+        try {
+            $data = $this->clientFactory->getClient()->webhooks()->list()->toArray();
+        } catch (ResponseException $e) {
+            throw new ApiShipException($e->getErrorMessage() ?: $e->getMessage(), (int)$e->getCode(), $e);
+        }
+
+        $rows = isset($data['rows']) && is_array($data['rows']) ? $data['rows'] : $data;
+        return array_values(array_filter($rows, 'is_array'));
+    }
+
+    protected function deleteSubscription(string $uuid): void
+    {
+        try {
+            $this->clientFactory->getClient()->webhooks()->delete($uuid);
+        } catch (ResponseException $e) {
+            throw new ApiShipException($e->getErrorMessage() ?: $e->getMessage(), (int)$e->getCode(), $e);
+        }
     }
 
     protected function withSubscriptionsLock(callable $callback): void
@@ -200,10 +214,7 @@ class WebhookService implements WebhookServiceContract
                     $this->deleteSubscription((string)$subscription['uuid']);
                 }
                 foreach ($original as $subscription) {
-                    $this->subscribe((string)$subscription['url'], $type, array_intersect_key(
-                        $subscription,
-                        array_flip(['authHeaderName', 'authHeaderValue'])
-                    ));
+                    $this->subscribe((string)$subscription['url'], $type);
                 }
             } catch (\Throwable $e) {
                 $errors[] = $type . ': ' . $e->getMessage();
@@ -214,26 +225,6 @@ class WebhookService implements WebhookServiceContract
             : ' Не удалось восстановить подписки: ' . implode('; ', $errors));
         log('ApiShip: ' . $message);
         throw new ApiShipException($message, 0, $cause);
-    }
-
-    public function isAuthorized(?string $headerValue): bool
-    {
-        $secret = $this->webhookSecret ?? $this->options->webhookSecret;
-        return $secret !== '' && is_string($headerValue) && hash_equals($secret, $headerValue);
-    }
-
-    public function handle(WebhookEventDto $event, string $rawBody): bool
-    {
-        $connection = Application::getInstance()->getConnection();
-        $key = 'apiship_webhook_' . md5($event->orderId !== '' ? $event->orderId : $rawBody);
-        if (!$connection->lock($key, 30)) {
-            throw new ApiShipException('Заказ ApiShip уже обновляется другим вебхуком');
-        }
-        try {
-            return $this->handleLocked($event, $rawBody);
-        } finally {
-            $connection->unlock($key);
-        }
     }
 
     protected function handleLocked(WebhookEventDto $event, string $rawBody): bool
