@@ -137,7 +137,7 @@ ID в свойство заказа. Пример шаблона `checkout` за
 DTO; это зависимость шаблона, а не модуля ApiShip.
 
 AJAX-действие `beeralex:apiship.api.PointsController.list` принимает GET с
-непустым `filter`, `limit` (1–100) и `offset`, использует CSRF-фильтр Bitrix и
+непустым `filter`, `limit` (1–99999) и `offset`, использует CSRF-фильтр Bitrix и
 возвращает `items` и `total`. См.
 [`PointsController`](../lib/Controllers/PointsController.php).
 

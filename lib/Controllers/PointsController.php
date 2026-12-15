@@ -41,7 +41,7 @@ class PointsController extends Controller
             $this->addError(new Error('Filter cannot be empty'));
             return null;
         }
-        $limit   = max(1, min(100, (int)($request->get('limit') ?? 50)));
+        $limit   = max(1, (int)($request->get('limit') ?? 50));
         $offset  = max(0, (int)($request->get('offset') ?? 0));
 
         try {
